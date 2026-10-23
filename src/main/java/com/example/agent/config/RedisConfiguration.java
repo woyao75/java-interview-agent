@@ -12,7 +12,7 @@ public class RedisConfiguration {
     @ConditionalOnMissingBean(StringRedisTemplate.class)
     public StringRedisTemplate stringRedisTemplate(RedisConnectionFactory connectionFactory) {
         StringRedisTemplate template = new StringRedisTemplate(connectionFactory);
-        // 不把 Redis 命令加入数据库事务；跨 MySQL、Redis、QQ 不存在本项目可保证的原子提交。
+        // 业务多键写入由 Lua 完成；Redis 与 QQ 之间仍无法原子提交。
         template.setEnableTransactionSupport(false);
         return template;
     }

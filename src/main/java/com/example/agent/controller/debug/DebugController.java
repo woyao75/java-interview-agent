@@ -1,6 +1,5 @@
 package com.example.agent.controller.debug;
 
-import com.example.agent.common.AppException;
 import com.example.agent.common.Result;
 import com.example.agent.config.PushProperties;
 import com.example.agent.dto.KnownUsersResponse;
@@ -49,9 +48,13 @@ public class DebugController {
 
     @GetMapping("/api/question/random")
     public Result<QuestionPreview> randomQuestion() {
-        QuestionPreview preview = questions.previewRandom().orElseThrow(() ->
-                new AppException(HttpStatus.NOT_FOUND, "NO_QUESTION", "题库没有可预览的题目"));
-        return Result.ok(preview);
+        return generateQuestion();
+    }
+
+    // 生成会产生模型调用费用，推荐使用 POST；旧 GET 路由保留兼容。
+    @PostMapping("/api/question/generate")
+    public Result<QuestionPreview> generateQuestion() {
+        return Result.ok(questions.generatePreview());
     }
 
     @GetMapping("/api/qq/users")

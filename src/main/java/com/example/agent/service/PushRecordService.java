@@ -7,26 +7,27 @@ import com.example.agent.dto.SendResult;
 import com.example.agent.dto.SendStatus;
 import com.example.agent.entity.PushRecord;
 import com.example.agent.entity.Question;
-import com.example.agent.mapper.PushRecordMapper;
+import com.example.agent.repository.PushRecordRepository;
 import com.example.agent.util.QqDiagnostics;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.BeanUtils;
 
 @Service
 public class PushRecordService {
-    private final PushRecordMapper mapper;
+    private final PushRecordRepository repository;
     private final PushProperties properties;
 
-    public PushRecordService(PushRecordMapper mapper, PushProperties properties) {
-        this.mapper = mapper;
+    public PushRecordService(PushRecordRepository repository, PushProperties properties) {
+        this.repository = repository;
         this.properties = properties;
     }
 
     public PushRecord dailyBlocker(String user, LocalDate date) {
         try {
-            return mapper.selectDailyBlocker(properties.getQq().getAppId(), user, date);
+            return repository.selectDailyBlocker(properties.getQq().getAppId(), user, date);
         } catch (RuntimeException ex) {
             throw unavailable("DAILY_STATE_UNAVAILABLE", ex);
         }
@@ -47,7 +48,7 @@ public class PushRecordService {
         record.setCreatedAt(time);
         record.setUpdatedAt(time);
         try {
-            if (mapper.insert(record) != 1 || record.getId() == null) {
+            if (repository.insert(record) != 1 || record.getId() == null) {
                 throw new IllegalStateException("SENDING 写入未确认");
             }
             return record;
@@ -59,7 +60,7 @@ public class PushRecordService {
     public void finish(PushRecord record, SendResult result, Instant confirmedAt) {
         // 用新对象更新，避免更新失败时把内存中的 SENDING 误当成已持久化结果。
         PushRecord update = new PushRecord();
-        update.setId(record.getId());
+        BeanUtils.copyProperties(record, update);
         update.setDeliveryStatus(DeliveryStatus.valueOf(result.status().name()));
         update.setSuccess(result.status() == SendStatus.ACCEPTED ? 1 : 0);
         update.setQqMessageId(result.messageId());
@@ -71,7 +72,7 @@ public class PushRecordService {
                     properties.getQq().getClientSecret(), properties.getQq().getBotSecret()));
         }
         try {
-            if (mapper.updateById(update) != 1) {
+            if (repository.updateById(update) != 1) {
                 throw new IllegalStateException("发送结果更新未确认");
             }
         } catch (RuntimeException ex) {
@@ -80,7 +81,7 @@ public class PushRecordService {
     }
 
     private LocalDateTime local(Instant instant) {
-        // 与 DATETIME(3) 和 Redis 毫秒 score 对齐。
+        // 统一使用毫秒精度，与 Redis 窗口 score 对齐。
         return LocalDateTime.ofInstant(Instant.ofEpochMilli(instant.toEpochMilli()), properties.zoneId());
     }
 

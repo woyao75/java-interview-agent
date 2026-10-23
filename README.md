@@ -1,14 +1,14 @@
 # Java 后端每日一问：QQ 官方 C2C + Webhook
 
-每天通过 QQ 官方机器人，向已登记的单聊用户推送 Java 后端面试题。支持题库预览、用户登记和可选的 LLM 润色；润色失败时使用原题。
+每天通过 QQ 官方机器人，向已登记的单聊用户推送模型实时生成的 Java 后端面试题。每位用户在发送前独立生成一题，Redis 保存生成题目、参考答案和发送记录，不再从本地固定题库抽题。模型不可用或输出无效时明确失败，不使用旧题补发。
 
-项目使用 Java 17、Spring Boot 3.2.12、MyBatis-Plus 3.5.7、MySQL Connector/J 8.3.0 和 Lombok 1.18.36，不依赖 QQ SDK、AI 框架或额外的调度平台。
+项目使用 Java 17、Spring Boot 3.2.12、Redis 和 Lombok 1.18.36，不再依赖 MySQL、JDBC 或 MyBatis-Plus，也不依赖 QQ SDK、AI 框架或额外的调度平台。面试题仍可以涉及 MySQL，它只是题目分类，不是应用运行依赖。
 
 首次启动默认监听 `127.0.0.1:8080`，使用 mock 模式，定时任务、LLM 和调试接口均关闭。真实主动推送需要账号具备相应权限、双方已建立好友关系，且用户允许接收主动消息。用户登记成功只说明机器人见过该用户。
 
 ## 1. 环境准备与构建
 
-本地需要 JDK 17（含 SunEC）、Maven 3.6.3+、MySQL 8.0.16+ 和 Redis 6/7。MySQL 版本要求来自表中的 CHECK 约束。
+本地需要 JDK 17（含 SunEC）、Maven 3.6.3+ 和独立部署的 Redis 6/7。应用不需要创建数据库、执行 SQL 或配置 DB_URL/DB_USER/DB_PWD。Redis Cluster 不在本版范围内。
 
 在项目根目录执行：
 
@@ -21,40 +21,28 @@ mvn package
 
 先确认 `mvn -version` 显示的也是 Java 17。构建生成 `target/java-interview-agent-1.0.0.jar`。默认测试会模拟外部依赖，不需要 QQ/LLM 凭证，也不会访问真实 QQ。
 
-## 2. 创建数据库
+如果 Maven 显示 Java 25 等其他版本，先切换当前终端的 JDK。POM 中的 `release=17` 只设置目标版本，不会切换 Maven 使用的编译器。在 PowerShell 中执行下面的命令，将路径换成本机 JDK 17 安装目录：
 
-用有建库权限的账号登录 MySQL，按提示输入密码：
-
-```text
-mysql -h 127.0.0.1 -P 3306 -u root -p
+```powershell
+$env:JAVA_HOME = 'C:\path\to\jdk-17'
+$env:Path = "$env:JAVA_HOME\bin;$env:Path"
+mvn -version
+mvn clean test
 ```
 
-在启动应用前执行以下 SQL，并替换示例密码：
+这只影响当前终端。使用 IDE 构建时，还要将 Maven Runner 的 JRE 设为 JDK 17。
 
-```sql
-CREATE DATABASE IF NOT EXISTS interview_agent
-  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
-CREATE USER IF NOT EXISTS 'interview_agent'@'localhost'
-  IDENTIFIED BY 'replace-with-local-password';
-GRANT SELECT, INSERT, UPDATE, CREATE ON interview_agent.*
-  TO 'interview_agent'@'localhost';
-```
+## 2. Redis 存储与旧版升级
 
-如果账号已经存在，`CREATE USER IF NOT EXISTS` 会保留原密码。远程连接时，按实际来源主机创建账号并授权，数据库端口不要直接开放到公网。
+本版移除了 MySQL 和 MyBatis-Plus 的依赖、Mapper、数据源配置和 SQL 初始化脚本。所有新生成的题目和发送记录都保存到 Redis，同一 AppID 下使用 Redis 序列分配 Long ID。序列、记录和索引必须一起备份恢复，不能只恢复其中一部分。
 
-应用启动时，Spring Boot 依次执行 `schema.sql` 和 `data.sql`。`IF NOT EXISTS` 会保留已有表；种子 ID 已存在时，脚本只将 ID 赋回原值，保留题干和答案。推送记录也会保留。脚本不负责升级旧表结构，结构变更需要另做迁移。
+题目、推送记录、当天阻断标记和序列不设 TTL，应用不会在重启时清空。成功索引会在读取时删掉超过 168 小时的成员，原始推送记录仍保留。归档会持续占用内存，需要根据使用量备份、监控并规划保留策略；本版没有自动归档清理工具。
 
-首次启动后执行下面的查询，再正常停止、重启应用，比较两次结果：
+旧 MySQL 中的记录不会被删除，也不会自动迁入 Redis。如果旧版已经真实发送过消息，先停止旧实例，备份 MySQL 和 Redis，核对当天 ACCEPTED/SENDING/UNKNOWN 及近 7 天成功历史，再完成数据迁移后启用真实发送。不能通过清空历史来让新版继续运行。尤其是只保存在旧 MySQL 中的 UNKNOWN/SENDING，新版无法自行识别，直接切换可能重复发送。
 
-```sql
-USE interview_agent;
-SELECT COUNT(*) AS question_count FROM question;
-SELECT category, COUNT(*) AS total FROM question GROUP BY category;
-SELECT COUNT(*) AS record_count FROM push_record;
-SHOW INDEX FROM push_record;
-```
+旧 Redis 的窗口若仍引用 MySQL 中的题目，而 Redis 没有对应题目归档，新版会返回历史读取失败并停止本轮。测试环境从未真实发送时，可换用一个全新的 mock AppID 并重新登记模拟用户，不要对真实 AppID 套用这种方式。
 
-如果没有自行增加题目，两次查询都应得到 30 条：JVM、集合、并发、Spring、MySQL、Redis 各 4 条，网络和算法各 3 条。重启前的业务记录应仍然存在。
+升级后使用 `mvn clean package`，以移除旧 target 中残留的 SQL 和依赖。外置配置中的 spring.datasource、spring.sql.init、mybatis-plus 以及 DB_* 环境变量可以删除。应用不会读取它们。
 
 ## 3. Redis 与 AOF
 
@@ -62,18 +50,20 @@ SHOW INDEX FROM push_record;
 
 ```conf
 appendonly yes
-appendfsync everysec
+appendfsync always
 maxmemory-policy noeviction
 ```
 
 使用容器时可参考下面的命令。验证记录中未执行这组命令。
 
 ```text
-docker run -d --name interview-redis -p 127.0.0.1:6379:6379 -v interview-redis-data:/data redis:7.4.2 redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+docker run -d --name interview-redis -p 127.0.0.1:6379:6379 -v interview-redis-data:/data redis:7.4.2 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction
 docker exec interview-redis redis-cli PING
 ```
 
-AOF everysec 在故障时仍可能丢失最近的写入，需要配合持久卷和备份。登记用户的 Set 虽然没有 TTL，仍可能因误删、淘汰或未持久化重启而丢失。应用不会从推送记录中自动恢复登记名单。
+Redis 现在是业务记录的唯一存储，建议使用 AOF always、持久卷、备份和 noeviction，并监控磁盘及内存。always 会增加写延迟；改用 everysec 时故障可能丢失最近约一秒的记录，其中可能包含 SENDING 或当天成功标记，进而增加重复发送风险。AOF 不是 exactly-once 保证，误删、数据损坏或不完整恢复也会破坏去重依据。
+
+登记 Set 不设 TTL，但仍可能因误删或未持久化重启而丢失。应用不会从推送记录自动恢复名单。Redis 故障时停止推送；Redis 数据整体丢失时，没有第二个数据库可用于恢复成功事实，应先停用真实发送并从可靠备份和平台证据核对。
 
 | Redis key | 内容与过期方式 |
 | --- | --- |
@@ -81,17 +71,21 @@ AOF everysec 在故障时仍可能丢失最近的写入，需要配合持久卷�
 | `pushed:question:{appId}:{userOpenid}` | 题目 ID → 成功确认 Unix 毫秒的 ZSET；8 天空闲 TTL |
 | `qq:access_token:{appId}` | AccessToken，TTL 为 expires_in − 60 秒 |
 | `qq:processed_event:{appId}:{eventIdentity}` | 回调处理标记，默认 24 小时 |
+| `agent:sequence:{appId}:question` / `:push` | 题目与记录 ID 序列，无 TTL |
+| `agent:question:{appId}:{id}` | 生成题目 JSON，含参考答案，无 TTL |
+| `agent:push_record:{appId}:{id}` | 完整发送记录 JSON，无 TTL |
+| `agent:push_daily:{appId}:{userOpenid}:{yyyy-MM-dd}` | 当天 SENDING/ACCEPTED/UNKNOWN 的记录 ID，无 TTL |
+| `agent:accepted_records:{appId}:{userOpenid}` | 记录 ID → 成功确认毫秒的索引 ZSET，按 168 小时清理成员 |
 
-每次取题前，应用删除 `score <= now − 168h` 的成员，再排除窗口内已经成功发送的题目。数据库中的最近成功记录也会参与检查，并补回 Redis 漏写的历史。Redis 不可用时，本轮推送停止。
+每次生成前，应用删除 `score <= now − 168h` 的成员，并读取 Redis 最近成功归档，补回滚动窗口漏写的历史。随后按这些 ID 读取历史题干，作为模型的避重输入。模型返回后，程序统一全半角、英文大小写并去掉空白和标点，检查题干是否与该用户近期成功题目相同。重复时跳过，不归档、不请求第二次，也不清历史。
+
+不同用户的成功历史相互独立。语义相同但措辞不同的题目只能通过 Prompt 尽量避免，代码不保证语义去重。Redis 或历史题目读取不可用时，本轮停止，不能跳过去重继续发送。
 
 ## 4. 本地运行（mock）
 
 下面使用 PowerShell。使用 Bash 时，将环境变量写法改为 `export NAME=value`，`curl.exe` 改为 `curl`。
 
 ```powershell
-$env:DB_URL = 'jdbc:mysql://localhost:3306/interview_agent?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=UTF-8'
-$env:DB_USER = 'interview_agent'
-$env:DB_PWD = 'replace-with-local-password'
 $env:REDIS_HOST = 'localhost'
 $env:REDIS_PORT = '6379'
 $env:REDIS_PASSWORD = ''
@@ -100,11 +94,14 @@ $env:QQ_MODE = 'mock'
 $env:QQ_APP_ID = 'local-mock'
 $env:PUSH_ENABLED = 'false'
 $env:DEBUG_API_ENABLED = 'true'
-$env:LLM_ENABLED = 'false'
+$env:LLM_ENABLED = 'true'
+$env:LLM_BASE_URL = 'https://api.deepseek.com/v1'
+$env:LLM_API_KEY = 'replace-with-llm-key'
+$env:LLM_MODEL = 'deepseek-chat'
 java -jar target/java-interview-agent-1.0.0.jar
 ```
 
-启动前替换示例密码。应用不会自动读取 `.env` 文件，可以通过环境变量、命令行参数或 Spring 外置配置传入参数。真实凭证不要提交到仓库。
+启动前替换模型 API Key，Redis 设置密码时也需填写。mock 只模拟 QQ 发送，出题仍调用你配置的模型，可能产生模型费用。没有模型 Key 时可以启动、查看用户和检查错误处理，但不能生成有效题目。应用不会自动读取 `.env` 文件，可以通过环境变量、命令行参数或 Spring 外置配置传入参数。真实凭证不要提交到仓库。
 
 另开终端，用 Redis CLI 登记一个模拟用户：
 
@@ -123,14 +120,14 @@ Redis 需要密码时，通过 Redis CLI 的 `REDISCLI_AUTH` 环境变量传入�
 然后调用本机调试接口：
 
 ```powershell
-curl.exe -i http://127.0.0.1:8080/api/question/random
+curl.exe -i -X POST http://127.0.0.1:8080/api/question/generate
 curl.exe -i http://127.0.0.1:8080/api/qq/users
 curl.exe -i -X POST http://127.0.0.1:8080/api/push/once
 ```
 
-预览接口只返回题目，不包含答案，也不修改推送历史。模拟发送返回 `SIMULATED`，控制台会显示模拟标记和内容，数据库记录为 `success=0`。模拟过程不访问 QQ，也不写入成功历史或占用当天成功次数，因此同一天可以反复调试。
+生成预览接口每次请求模型，只返回分类、难度、题干和空的 id，不包含答案，不写 Redis 归档，也不修改推送历史。模拟发送返回 `SIMULATED`，控制台会显示模拟标记和内容，Redis 推送记录为 `success=0`。模拟过程不访问 QQ，也不写入成功历史或占用当天成功次数，因此同一天可以反复调试。
 
-要检查润色降级，先正常停止应用，保留 mock 配置，再启用 LLM 并留空 API Key：
+要检查模型配置失败，先正常停止应用，保留 mock 配置，将模型 API Key 留空：
 
 ```powershell
 $env:LLM_ENABLED = 'true'
@@ -138,9 +135,9 @@ $env:LLM_API_KEY = ''
 java -jar target/java-interview-agent-1.0.0.jar
 ```
 
-再次手动推送时，日志应出现 `LLM_KEY_MISSING`，发送内容为完整原题，程序不会请求 LLM。启用 LLM 后，应用会在启动时检查模板，即使 API Key 为空也一样。模板缺失或内容为空会导致启动失败。
+再次生成预览应返回 HTTP 503 和 `LLM_KEY_MISSING`；手动推送会返回依赖故障及逐用户原因。程序不会调用模型或 QQ，也不会创建发送记录。`LLM_ENABLED=false` 对应 `LLM_DISABLED`。启用 LLM 后，应用会在启动时检查生成模板，即使 API Key 为空也一样，模板缺失或为空会启动失败。
 
-## 5. 接入 LLM（可选）
+## 5. 配置模型出题（必需）
 
 ```powershell
 $env:LLM_ENABLED = 'true'
@@ -153,15 +150,25 @@ $env:LLM_MODEL = 'deepseek-chat'
 
 QQ 和 LLM 使用各自的 RestTemplate：QQ 的连接、读取超时默认都是 5 秒；LLM 的连接超时为 3 秒，读取超时为 10 秒。
 
-请求模型时只发送分类和题干，答案、openid、凭证和用户私聊都不会发送。模板通过 Resource 输入流读取，打包成 JAR 后也能使用。需要外置模板时，可指定文件路径：
+模型通过 OpenAI 兼容 Chat Completions 接口生成题目。请求只包含生成规则和该用户近 168 小时成功题干，不发送 openid、历史答案或私聊内容。API Key 只放在鉴权头中。每人每轮最多请求一次，不再额外调用润色接口。
+
+模板为 `src/main/resources/prompts/question_generate.txt`，通过 Resource 输入流读取，打包成 JAR 后也能使用。需要外置模板时，可设置 `LLM_PROMPT_LOCATION`，或指定参数：
 
 ```text
-java -jar target/java-interview-agent-1.0.0.jar --llm.prompt-location=file:./question_polish.txt
+java -jar target/java-interview-agent-1.0.0.jar --llm.prompt-location=file:./question_generate.txt
 ```
 
-模型返回空白内容、超过 80 个 Unicode 码点或包含代码围栏时，应用会记录原因码，改用完整原题。JSON 解析失败、HTTP 错误或网络异常也按同样方式处理，不截断内容，也不再次请求模型。
+模型的 `choices[0].message.content` 必须是恰好包含四个字段的 JSON 对象：
 
-80 字限制只针对润色结果。原题会完整保留，题干仍需简洁，并遵守 QQ 的内容和长度规则。模板要求模型保留技术含义且不输出答案，但程序无法验证所有语义要求，联调时仍需检查实际输出。
+```json
+{"category":"JVM","difficulty":2,"content":"Java 17 中，什么是 GC Roots？","answer":"GC Roots 是可达性分析的起点，例如活动线程栈中引用的对象、静态字段引用的对象和 JNI 引用等。"}
+```
+
+这只是返回格式示例，不是运行时的备用题。分类限制为 JVM、集合、并发、Spring、MySQL、Redis、网络、算法；difficulty 必须为整数 1、2、3；content 为不超过 80 个 Unicode 码点的问题；answer 为不超过 4000 个码点的非空参考答案。答案留档在 Redis 的 agent:question 键中，不放进 QQ 消息或公开预览响应。模型答案未经人工核验，不能保证全部技术结论正确。
+
+外层响应和内层 JSON 都拒绝重复字段、尾随内容和非法格式；空题干、无答案、超长题干或不合法分类也会失败。网络异常、HTTP 错误和超时不自动重试。失败只记录安全的内部原因码，不输出模型响应全文或凭证。
+
+生成规则、模型地址、模型名称、Key 和超时都可配置；`base-url` 已包含版本前缀，例如 `/v1`。默认读取超时为 10 秒，实际模型较慢时可以通过 Spring 外置配置或 `--llm.read-timeout=30s` 调整。关闭模型不代表切换到本地题库，只会使生成请求失败。
 
 ## 6. 配置真实 QQ 发送
 
@@ -237,7 +244,8 @@ ngrok http http://127.0.0.1:18080
 | 接口 | 开关与响应 |
 | --- | --- |
 | `POST /api/push/once` | debug 开启；执行统一流程，返回 Result 和逐用户统计 |
-| `GET /api/question/random` | debug 开启；只预览、不返回 answer |
+| `POST /api/question/generate` | debug 开启；调用模型生成预览，不写归档、不返回 answer |
+| `GET /api/question/random` | 兼容旧调用，行为同生成预览，也会请求模型并产生费用 |
 | `GET /api/qq/users` | debug 开启；当前 AppID 的登记名单 |
 | `POST /api/qq/webhook` | 仅 real 注册；QQ 原始协议响应，不套 Result |
 
@@ -250,9 +258,9 @@ ngrok http http://127.0.0.1:18080
 | ACCEPTED | QQ 明确接受并返回消息 ID，不代表用户已读；当天跳过，记录成功历史 |
 | FAILED | 已知未接受，如权限不足、用户拒收、429；本轮不重试，后续人工触发可再尝试 |
 | UNKNOWN | 超时、响应异常、特殊成功状态或无法确认提交；当天禁止自动和手动重发 |
-| SENDING | 发送前已落库；崩溃遗留也按待人工核对处理，当天禁止重发 |
+| SENDING | 发送前已写入 Redis；崩溃遗留也按待人工核对处理，当天禁止重发 |
 | SIMULATED | mock，仅模拟，不占真实成功次数与窗口 |
-| SKIPPED_NO_QUESTION | 完整候选集合为空；不清历史、不发送重复题 |
+| SKIPPED_NO_QUESTION | 模型生成了规范化后相同的近期题目；reasonCode=LLM_DUPLICATE_QUESTION，本轮跳过 |
 | NO_USERS | 空列表，提示先给机器人发消息，不是异常 |
 | SKIPPED_BUSY | 同一实例已有批次，HTTP 409 |
 
@@ -272,33 +280,35 @@ java -jar target/java-interview-agent-1.0.0.jar --push.qq.min-message-interval=3
 
 ## 9. 排查故障
 
-- 启动失败时，先检查配置绑定、数据库是否存在、账号权限、端口、SQL 初始化和模板路径。duration 必须是至少 1ms 的整数毫秒，并能用 long 纳秒表示；HTTP 超时不能超过 2147483647ms。
-- MySQL 提示 Public Key Retrieval is not allowed 时，优先配置数据库 TLS。受信任的本机调试可以在 DB_URL 中追加 `&allowPublicKeyRetrieval=true`，公网数据库不要直接照搬。
+- 生成失败时，先查看 `LLM_DISABLED`、`LLM_KEY_MISSING`、`LLM_TIMEOUT`、`LLM_HTTP_ERROR` 或 `LLM_QUESTION_INVALID` 等原因码，检查模型配置及其 JSON 输出能力。不会切回固定题库。
+- 启动失败时，先检查配置绑定、账号权限、端口、Redis 连接和模板路径。duration 必须是至少 1ms 的整数毫秒，并能用 long 纳秒表示；HTTP 超时不能超过 2147483647ms。
+- 编译时大量提示找不到 getter、setter 或 `log`，先检查 `mvn -version`。本机曾在 Maven 使用 Java 25 时复现此问题，这些成员由 Lombok 生成；先按构建步骤切换到 JDK 17。
 - Token 获取失败时，检查 app-id/client-secret、Token URL、Redis、业务 code，以及 expires_in 是否大于 60。日志保留原因码和 TraceID，不打印凭证。
 - 遇到权限不足或用户拒收，先查逐用户结果中的 platformCode、HTTP 状态和 TraceID，再核对平台权限与客户端开关。登记名单只能证明用户曾与机器人联系。
 - 回调返回 401 时，检查 AppID、BotSecret、原始请求字节、签名头和系统时间。400 表示 JSON 或必要字段不合法，503 表示登记依赖故障。
 - 记录为 UNKNOWN/SENDING 时，先停止重发，再结合 recordId、qq_message_id、trace_id、脱敏用户日志和平台侧证据核对。应用没有自动状态查询或人工确认接口。
-- QQ 已接受但存储失败时，批次和日志会保留核对信息，批次中包含 SendResult、recordId、消息 ID 和 TraceID。再次发送可能造成重复。如果 DB 已记录 ACCEPTED、Redis 却漏写了历史，下次取题会从 DB 补回。
+- QQ 已接受但存储失败时，批次和日志会保留核对信息，批次中包含 SendResult、recordId、消息 ID 和 TraceID。再次发送可能造成重复。如果 Redis 推送归档已记录 ACCEPTED、滚动窗口却漏写，下次取题会通过成功索引补回；Redis 整体丢失则无法这样恢复。
 
-可以先用只读 SQL 查看最近的记录：
+可以通过 recordId 查看完整的推送记录，下面命令只读。openid 出现在 Redis key 和记录中，查看结果不要直接贴到公开日志：
 
-```sql
-SELECT id, app_id, user_openid, question_id, biz_date, push_time,
-       delivery_status, success, qq_message_id, trace_id, error_msg, updated_at
-FROM push_record
-WHERE app_id = 'replace-with-app-id'
-ORDER BY id DESC LIMIT 50;
+```text
+redis-cli GET agent:push_record:replace-with-app-id:replace-with-record-id
+redis-cli GET agent:push_daily:replace-with-app-id:replace-with-user-openid:2026-10-23
+redis-cli ZRANGE agent:accepted_records:replace-with-app-id:replace-with-user-openid 0 -1 WITHSCORES
+redis-cli --scan --pattern 'agent:push_record:replace-with-app-id:*'
 ```
 
-运维修正记录前，需要取得可靠证据。确认 QQ 已接受时，将状态和成功标记同步设为 ACCEPTED/success=1，并保留真实确认时间；只有确认未接受，才能设为 FAILED/success=0。无法确认就保留 UNKNOWN。
+不要直接删除当天标记或修改 JSON 来强行重发。推送记录、当天标记和成功索引需要保持一致；发现缺失或矛盾时，应用会停止本轮发送。取得可靠平台证据后再由运维修复，应用没有人工确认接口或自动迁移工具。无法确认的记录保留 UNKNOWN/SENDING。
 
-已接受记录的 updated_at 用于恢复成功历史，不要随意修改。自动阻断只覆盖该业务日期，跨日期的未知记录仍需要人工核对，后续日期也可能出现重复内容。
+自动阻断只覆盖该业务日期，跨日期的未知记录仍需人工核对。成功记录的 updatedAt 用于恢复成功窗口，不要随意修改。
 
 ## 10. 运行限制与协议依据
 
-手动和定时入口共用 PushService 的非阻塞运行锁，运行结束后在 finally 中释放。每日幂等检查以 MySQL 记录为准，不依赖进程内的成功集合。应用先写入 SENDING，再请求 QQ；写入失败就停止发送。数据库事务不会跨越 LLM 或 QQ 网络请求。
+手动和定时入口共用 PushService 的非阻塞运行锁，运行结束后在 finally 中释放。每日幂等检查以 Redis 当天标记和持久化记录为准，不依赖进程内的成功集合。应用先生成并保存题目，再写入 SENDING，最后请求 QQ；任何发送前写入失败都停止发送。LLM 或 QQ 网络请求期间不持有 Redis 事务。创建 SENDING 时，Lua 一起写入记录和当天阻断标记；完成发送时，Lua 更新记录，ACCEPTED 同时加入成功索引，FAILED/SIMULATED 才移除当天标记。成功窗口另写，漏写可通过索引恢复。
 
-项目按单实例设计，不提供多实例调度互斥，也无法保证 MySQL、Redis、QQ 之间原子提交或 exactly-once。一个 AppID 应只运行一个实例，并统一通过同一个入口发送消息。其他未共享节流器的发送器会超出这里的并发和频控保证。
+Lua 脚本能避免正常执行时其他客户端观察到中间状态，但脚本运行错误不提供事务回滚。写入顺序优先保留阻断依据，发现归档或索引不一致就停止，不能将其解释为未发送。
+
+项目按单实例设计，不提供多实例调度互斥，也无法保证 Redis、QQ 之间原子提交或 exactly-once。一个 AppID 应只运行一个实例，并统一通过同一个入口发送消息。其他未共享节流器的发送器会超出这里的并发和频控保证。
 
 以下官方文档已于 2026-10-23 联网核对，分别对应代码中的协议处理：
 
@@ -315,43 +325,42 @@ ORDER BY id DESC LIMIT 50;
 
 ## 11. 对抗式审查与验证记录
 
-对抗式审查重点检查了成功误判、重复发送和故障遗漏。默认 JSON 解析可能接受重复字段或尾随正文，让后一个零错误码覆盖前面的拒绝码。QQ、Token 和 LLM 响应现在都使用严格解析：遇到这类异常，QQ 结果记为 UNKNOWN，Token 不写入缓存，LLM 则回退原题。
+本版保留对 QQ 协议的严格处理：拒绝重复字段和尾随 JSON，不让后一个零错误码覆盖拒绝码；无法确认的消息记为 UNKNOWN，Token 失败不缓存。模型外层响应和内层题目分别解析，模型失败不会读取本地旧题补发。
 
-发送器也会识别负数非零业务错误码。配置中的 duration 如果会发生精度截断或纳秒溢出，应用会在启动时拒绝该配置。
+存储改造的检查重点是：发送前 SENDING 写入失败时不调用 QQ；只有 FAILED/SIMULATED 可以解除当天标记；重建 Repository 后仍识别当天 ACCEPTED/SENDING/UNKNOWN；成功窗口漏写可以从同一 Redis 中的成功归档修复；归档缺失或身份矛盾时停止发送。题目、答案和记录的 JSON 需要支持 Java 时间类型，答案不进入预览或 QQ 内容。
 
-测试覆盖异常 JSON、错误码冲突、阻止无效 Token 入缓存、非法配置，以及跨北京时间零点后重新检查当天状态的场景。固定密码学向量、原始正文、无普通签名头的握手、重复回调、7 天精确边界、DB 历史修复、发送超时、入口并发、SENDING 残留和发送后存储失败也有对应测试。
+默认单元测试模拟 QQ/LLM HTTP 和 Redis，不访问真实 QQ。实际 Redis Lua 脚本的可选集成测试见下面步骤，需要先准备独立 Redis；使用唯一测试 AppID，不执行 FLUSHDB/FLUSHALL。
 
-本次验证未使用真实 QQ 账号，也没有取得有效的 MySQL/Redis 连接。真实主动发送、平台回调和数据库重启幂等性仍需在可用环境中验收。
+```powershell
+$env:REDIS_INTEGRATION_TEST = 'true'
+$env:TEST_REDIS_HOST = '127.0.0.1'
+$env:TEST_REDIS_PORT = '6379'
+$env:TEST_REDIS_PASSWORD = ''
+mvn '-Dtest=RedisStorageIntegrationTest' test
+Remove-Item Env:REDIS_INTEGRATION_TEST
+```
 
-源码、配置和产物的核对范围：
-
-- 核对固定依赖版本、Java 17 API、构造器注入，以及两个客户端的 Qualifier。
-- 检查配置属性绑定、默认开关、real 凭证校验和调试路由条件，并用测试验证。
-- 核对 SQL 字段、实体、Mapper、枚举及 DTO，静态检查 30 条题目和分类分布。
-- 检查 JAR 中的 application.yml、schema.sql、data.sql、Prompt 和全部主类。
-
-本地 mock 流程和 QQ 真实接受需要分开验收。SIMULATED 和 UNKNOWN 都不能记为发送成功。
-
-2026-10-23 实际验证记录：
+2026-10-23 Redis 存储版实际验证结果：
 
 | 检查 | 实际结果 |
 | --- | --- |
-| Java | 在 Zulu OpenJDK 17.0.20.1 上运行，使用 SunEC，未用较新 JDK 代替验证 |
-| `mvn clean test` | BUILD SUCCESS；161 项，失败 0、错误 0、跳过 0 |
-| `mvn package` | BUILD SUCCESS；生成可执行 Spring Boot JAR，同样运行全部测试 |
-| 文件与产物静态检查 | 45 个主 Java 文件、16 个测试文件、4 个资源文件；JAR 包含全部主类、资源和固定依赖，主类 class major=61；未发现禁止的依赖 |
-| 题库静态检查 | 恰好 30 条、ID 1～30 唯一、分类分布正确、每题题干/答案/难度齐全 |
-| JAR 启动检查 | Java 17 下启动成功；启用 LLM、留空 Key，确认能读取 JAR 内的 Prompt；mock 模式且 debug 关闭时，四个业务路径均返回 404 |
-| 启动检查的范围 | 传入 `--spring.sql.init.mode=never`，使用无效但未访问的数据库地址，只检查装配、资源和路由；未验证数据库就绪或完整 mock 流程 |
-| MySQL/Redis | root 空密码连接被拒（1045），Redis PING 探测超时；未执行表初始化、重启幂等或真实 Redis 状态验收 |
-| QQ/LLM 真实网络业务 | 未配置真实账号和 Key，未发送真实主动消息或调用模型；联网读取官方文档不计入业务联调 |
+| 运行环境 | Zulu OpenJDK 17.0.20.1，使用 SunEC |
+| `mvn clean test` | BUILD SUCCESS；201 项单元测试通过，失败 0、错误 0；5 个可选 Redis 集成测试入口默认跳过 |
+| `mvn package` | BUILD SUCCESS；再次运行相同测试，生成可执行 JAR |
+| JAR 内容 | 不含 MySQL、MyBatis、HikariCP、Spring JDBC、Mapper 类或 SQL 脚本；包含生成 Prompt 与两个 Lua 脚本，主类 class major=61 |
+| JAR 启动 | 未配置数据源、未添加 SQL 初始化覆盖参数，Java 17 下启动成功 |
+| 故障响应 | 缺少模型 Key 时生成接口返回 503 + LLM_KEY_MISSING；Redis 不可用时手动推送返回 503 + KNOWN_USERS_UNAVAILABLE |
+| 真实 Redis 集成 | 本机 127.0.0.1:6379 探测超时；本次未运行 Lua 集成测试，也未验证 AOF 故障恢复 |
 
-验证环境的 Maven 全局缓存目录受限，因此构建时指定了本地仓库：
+JAR 故障检查使用 mock、仅监听本机、关闭定时，显式指向不可用 Redis 地址，仅验证装配与失败响应。未配置真实模型 Key 或 QQ 账号，不声称已完成真实出题、官方回调或主动发送。准备好 Redis 后，应按上面的集成测试命令检查 Lua 和存储行为，再按 mock 步骤联调。
+
+本地验证使用的 JDK 和 Maven 缓存路径如下，只适用于本次工作目录：
 
 ```powershell
 $env:JAVA_HOME = 'D:\WorkSpace\my-robot\toolchains\zulu17.68.203-ca-jdk17.0.20.1-win_x64'
+$env:Path = "$env:JAVA_HOME\bin;$env:Path"
 mvn '-Dmaven.repo.local=D:\WorkSpace\my-robot\maven-cache' -B clean test
 mvn '-Dmaven.repo.local=D:\WorkSpace\my-robot\maven-cache' -B package
 ```
 
-上面的绝对路径仅记录本次验证环境，运行项目时按本机目录设置即可。SQL、JAR 内容和 class 版本还通过 Python 标准库做了断言检查。toolchains、Maven 缓存及验证日志均放在项目目录外，不属于源码。
+工具链、Maven 缓存和验证日志位于项目目录外，不属于源码。SIMULATED 和 UNKNOWN 都不能记为发送成功。

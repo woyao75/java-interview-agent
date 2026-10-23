@@ -3,7 +3,7 @@ package com.example.agent.service;
 import com.example.agent.common.DependencyUnavailableException;
 import com.example.agent.config.PushProperties;
 import com.example.agent.entity.PushRecord;
-import com.example.agent.mapper.PushRecordMapper;
+import com.example.agent.repository.PushRecordRepository;
 import com.example.agent.util.RedisKeys;
 import java.time.Clock;
 import java.time.Instant;
@@ -21,11 +21,11 @@ import org.springframework.stereotype.Service;
 @Service
 public class QuestionHistoryService {
     private final StringRedisTemplate redis;
-    private final PushRecordMapper records;
+    private final PushRecordRepository records;
     private final PushProperties properties;
     private final Clock clock;
 
-    public QuestionHistoryService(StringRedisTemplate redis, PushRecordMapper records,
+    public QuestionHistoryService(StringRedisTemplate redis, PushRecordRepository records,
                                   PushProperties properties, Clock clock) {
         this.redis = redis;
         this.records = records;
@@ -46,7 +46,7 @@ public class QuestionHistoryService {
                 excluded.add(Long.valueOf(member));
             }
 
-            // 数据库是成功事实的补充来源：Redis 丢写或被清空后仍不能重复选题。
+            // 从 Redis 成功记录修复滚动窗口漏写；Redis 整体丢失无法靠此恢复。
             LocalDateTime cutoffTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(cutoff),
                     properties.zoneId());
             List<PushRecord> accepted = Objects.requireNonNull(
@@ -65,7 +65,7 @@ public class QuestionHistoryService {
             for (Map.Entry<Long, Long> entry : latestScores.entrySet()) {
                 String member = entry.getKey().toString();
                 Double cachedScore = zsets.score(key, member);
-                // 修复不能用较旧的数据库记录覆盖较新的 Redis 成功时间。
+                // 修复不能用较旧的归档记录覆盖较新的窗口时间。
                 if (cachedScore == null || cachedScore < entry.getValue()) {
                     Objects.requireNonNull(zsets.add(key, member, entry.getValue()));
                     repaired = true;

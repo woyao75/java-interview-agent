@@ -8,7 +8,7 @@ import com.example.agent.dto.SendResult;
 import com.example.agent.dto.SendStatus;
 import com.example.agent.entity.PushRecord;
 import com.example.agent.entity.Question;
-import com.example.agent.mapper.PushRecordMapper;
+import com.example.agent.repository.PushRecordRepository;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -34,9 +34,8 @@ class PushBoundaryTest {
     };
     private final KnownUserService users = mock(KnownUserService.class);
     private final QuestionService questions = mock(QuestionService.class);
-    private final LlmService llm = mock(LlmService.class);
     private final QqSender sender = mock(QqSender.class);
-    private final PushRecordMapper mapper = mock(PushRecordMapper.class);
+    private final PushRecordRepository mapper = mock(PushRecordRepository.class);
     private final QuestionHistoryService history = mock(QuestionHistoryService.class);
 
     @ParameterizedTest
@@ -89,12 +88,11 @@ class PushBoundaryTest {
         question.setId(1L);
         question.setCategory("JVM");
         question.setContent("原题？");
-        when(questions.selectForUser("alice")).thenReturn(Optional.of(question));
-        when(llm.polish("JVM", "原题？")).thenAnswer(call -> {
+        when(questions.generateForUser("alice")).thenAnswer(call -> {
             now.set(Instant.parse("2026-10-22T16:00:01Z"));
-            return "原题？";
+            return Optional.of(question);
         });
-        return new PushService(users, questions, llm, sender,
+        return new PushService(users, questions, sender,
                 new PushRecordService(mapper, properties), history, properties, clock);
     }
 }

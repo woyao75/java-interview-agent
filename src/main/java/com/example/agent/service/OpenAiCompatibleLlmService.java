@@ -1,6 +1,9 @@
 package com.example.agent.service;
 
+import com.example.agent.common.AppException;
+import com.example.agent.common.DependencyUnavailableException;
 import com.example.agent.config.LlmProperties;
+import com.example.agent.dto.GeneratedQuestion;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -13,26 +16,17 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.io.ResourceLoader;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
+import org.springframework.http.*;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StreamUtils;
-import org.springframework.web.client.ResourceAccessException;
-import org.springframework.web.client.RestClientException;
-import org.springframework.web.client.RestClientResponseException;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.*;
 
 @Slf4j
 @Service
 public class OpenAiCompatibleLlmService implements LlmService {
-    private static final int MAX_CODE_POINTS = 80;
     private final RestTemplate client;
     private final ObjectMapper mapper;
     private final ObjectReader responseReader;
@@ -54,35 +48,32 @@ public class OpenAiCompatibleLlmService implements LlmService {
         if (!properties.isEnabled()) {
             return "";
         }
-        // 使用流读取，兼容 classpath、JAR 内资源和外置 Resource；不调用 getFile()。
+        // 流读取兼容 JAR 内资源，启用时缺少模板属于部署错误。
         try (InputStream input = resourceLoader.getResource(properties.getPromptLocation()).getInputStream()) {
             String template = StreamUtils.copyToString(input, StandardCharsets.UTF_8);
             if (template.isBlank()) {
-                throw new IllegalStateException("LLM 已启用，但 llm.prompt-location 指向空模板");
+                throw new IllegalStateException("LLM 已启用，但 llm.prompt-location 指向空生成模板");
             }
             return template;
         } catch (IOException ex) {
-            throw new IllegalStateException("LLM 已启用，但无法读取润色模板，请检查 llm.prompt-location", ex);
+            throw new IllegalStateException("LLM 已启用，但无法读取生成模板，请检查 llm.prompt-location", ex);
         }
     }
 
     @Override
-    public String polish(String category, String questionContent) {
-        Objects.requireNonNull(questionContent, "题干不能为空");
+    public GeneratedQuestion generate(List<String> recentQuestions) {
         if (!properties.isEnabled()) {
-            return fallback("LLM_DISABLED", questionContent);
+            throw unavailable("LLM_DISABLED");
         }
         if (properties.getApiKey() == null || properties.getApiKey().isBlank()) {
-            return fallback("LLM_KEY_MISSING", questionContent);
+            throw unavailable("LLM_KEY_MISSING");
         }
         try {
-            String userContent = mapper.writeValueAsString(Map.of(
-                    "category", category == null ? "" : category, "question", questionContent));
-            Map<String, Object> body = Map.of(
-                    "model", properties.getModel(),
+            // 只传历史题干用于避重，不传 openid、参考答案、私聊或凭证。
+            String userContent = mapper.writeValueAsString(Map.of("recent_questions", List.copyOf(recentQuestions)));
+            Map<String, Object> body = Map.of("model", properties.getModel(),
                     "messages", List.of(Map.of("role", "system", "content", prompt),
-                            Map.of("role", "user", "content", userContent)),
-                    "stream", false);
+                            Map.of("role", "user", "content", userContent)), "stream", false);
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
             headers.setBearerAuth(properties.getApiKey());
@@ -90,49 +81,53 @@ public class OpenAiCompatibleLlmService implements LlmService {
             ResponseEntity<String> response = client.exchange(url, HttpMethod.POST,
                     new HttpEntity<>(body, headers), String.class);
             if (!response.getStatusCode().is2xxSuccessful()) {
-                return fallback("LLM_HTTP_ERROR", questionContent);
+                throw unavailable("LLM_HTTP_ERROR");
             }
             if (response.getBody() == null || response.getBody().isBlank()) {
-                return fallback("LLM_EMPTY_RESPONSE", questionContent);
+                throw invalid("LLM_EMPTY_RESPONSE");
             }
             JsonNode root = responseReader.readTree(response.getBody());
             JsonNode choices = root.path("choices");
             if (!choices.isArray() || choices.isEmpty()) {
-                return fallback("LLM_RESPONSE_INVALID", questionContent);
+                throw invalid("LLM_RESPONSE_INVALID");
             }
             JsonNode content = choices.path(0).path("message").path("content");
-            if (!content.isTextual()) {
-                return fallback("LLM_RESPONSE_INVALID", questionContent);
+            if (!content.isTextual() || content.textValue().isBlank()) {
+                throw invalid("LLM_EMPTY_CONTENT");
             }
-            String polished = content.textValue().strip();
-            if (polished.isBlank()) {
-                return fallback("LLM_EMPTY_CONTENT", questionContent);
+            // 外层协议和模型返回的内层 JSON 都严格解析，拒绝重复字段、尾随正文和围栏。
+            JsonNode generated = responseReader.readTree(content.textValue());
+            if (generated == null || !generated.isObject() || generated.size() != 4
+                    || !generated.path("category").isTextual() || !generated.path("content").isTextual()
+                    || !generated.path("answer").isTextual() || !generated.path("difficulty").isIntegralNumber()
+                    || !generated.path("difficulty").canConvertToInt()) {
+                throw invalid("LLM_QUESTION_INVALID");
             }
-            if (polished.codePointCount(0, polished.length()) > MAX_CODE_POINTS) {
-                return fallback("LLM_CONTENT_TOO_LONG", questionContent);
-            }
-            if (polished.contains("```")) {
-                return fallback("LLM_FORMAT_INVALID", questionContent);
-            }
-            return polished;
+            return new GeneratedQuestion(generated.path("category").textValue(),
+                    generated.path("difficulty").intValue(), generated.path("content").textValue(),
+                    generated.path("answer").textValue());
         } catch (ResourceAccessException ex) {
-            String reason = ex.getMostSpecificCause() instanceof SocketTimeoutException
-                    ? "LLM_TIMEOUT" : "LLM_NETWORK_ERROR";
-            return fallback(reason, questionContent);
+            throw unavailable(ex.getMostSpecificCause() instanceof SocketTimeoutException
+                    ? "LLM_TIMEOUT" : "LLM_NETWORK_ERROR");
         } catch (RestClientResponseException ex) {
-            return fallback("LLM_HTTP_ERROR", questionContent);
+            throw unavailable("LLM_HTTP_ERROR");
         } catch (JsonProcessingException ex) {
-            return fallback("LLM_JSON_INVALID", questionContent);
+            throw invalid("LLM_JSON_INVALID");
         } catch (RestClientException ex) {
-            return fallback("LLM_CLIENT_ERROR", questionContent);
-        } catch (RuntimeException ex) {
-            return fallback("LLM_UNEXPECTED_ERROR", questionContent);
+            throw unavailable("LLM_CLIENT_ERROR");
+        } catch (IllegalArgumentException ex) {
+            throw invalid("LLM_QUESTION_INVALID");
         }
     }
 
-    private String fallback(String reason, String original) {
-        // 不记录响应全文、题干、API Key、请求头或底层异常消息。
-        log.warn("LLM 润色降级 reason={}", reason);
-        return original;
+    private DependencyUnavailableException unavailable(String reason) {
+        // 不记录模型响应、请求头或底层异常信息，不用本地旧题补偿。
+        log.warn("模型出题失败 reason={}", reason);
+        return new DependencyUnavailableException(reason, "模型出题服务不可用，未执行 QQ 发送", null);
+    }
+
+    private AppException invalid(String reason) {
+        log.warn("模型出题失败 reason={}", reason);
+        return new AppException(HttpStatus.BAD_GATEWAY, reason, "模型返回的题目无效，未执行 QQ 发送");
     }
 }

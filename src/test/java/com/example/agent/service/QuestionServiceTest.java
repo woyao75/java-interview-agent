@@ -1,102 +1,134 @@
 package com.example.agent.service;
 
 import com.example.agent.common.DependencyUnavailableException;
+import com.example.agent.config.PushProperties;
+import com.example.agent.dto.GeneratedQuestion;
 import com.example.agent.dto.QuestionPreview;
 import com.example.agent.entity.Question;
-import com.example.agent.mapper.QuestionMapper;
+import com.example.agent.repository.QuestionRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Set;
-import java.util.stream.Collectors;
-import java.util.stream.LongStream;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
-
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class QuestionServiceTest {
-    private final QuestionMapper questions = mock(QuestionMapper.class);
+    private final QuestionRepository questions = mock(QuestionRepository.class);
     private final QuestionHistoryService history = mock(QuestionHistoryService.class);
-    private final QuestionService service = new QuestionService(questions, history);
+    private final LlmService llm = mock(LlmService.class);
+    private final QuestionService service = new QuestionService(questions, history, llm,
+            Clock.fixed(Instant.parse("2026-10-23T01:00:00Z"), ZoneOffset.UTC), new PushProperties());
+    private final GeneratedQuestion generated = new GeneratedQuestion("JVM", 2, "什么是 GC Roots？", "可达性分析的起点。");
+
+    @BeforeEach
+    void setUp() {
+        when(history.recentQuestionIds(anyString())).thenReturn(Set.of());
+        when(llm.generate(anyList())).thenReturn(generated);
+        when(questions.insert(any(Question.class))).thenAnswer(call -> {
+            call.<Question>getArgument(0).setId(1000L);
+            return 1;
+        });
+    }
 
     @Test
-    void checksAllThirtyCandidatesBeforeDeclaringExhaustion() {
-        when(questions.selectAllIds()).thenReturn(LongStream.rangeClosed(1, 30).boxed().toList());
-        when(history.recentQuestionIds("alice")).thenReturn(
-                LongStream.rangeClosed(1, 29).boxed().collect(Collectors.toSet()));
-        when(questions.selectById(30L)).thenReturn(question(30L));
-
-        assertEquals(30L, service.selectForUser("alice").orElseThrow().getId());
+    void generatesNewQuestionAndArchivesAnswerInsteadOfSelectingLocalBank() {
+        Question question = service.generateForUser("alice").orElseThrow();
+        assertEquals(1000L, question.getId());
+        assertEquals(generated.content(), question.getContent());
+        assertEquals(generated.answer(), question.getAnswer());
+        assertEquals(LocalDateTime.of(2026, 10, 23, 9, 0), question.getCreatedAt());
+        verify(llm).generate(List.of());
         verify(history, never()).recordAccepted(anyString(), anyLong(), any());
     }
 
     @Test
-    void exhaustedQuestionBankReturnsEmptyWithoutClearingHistory() {
-        when(questions.selectAllIds()).thenReturn(List.of(1L, 2L));
-        when(history.recentQuestionIds("alice")).thenReturn(Set.of(1L, 2L));
-
-        assertTrue(service.selectForUser("alice").isEmpty());
-        verify(questions, never()).selectById(anyLong());
-        verify(history, never()).recordAccepted(anyString(), anyLong(), any());
-    }
-
-    @Test
-    void differentUsersHaveIndependentCandidates() {
-        when(questions.selectAllIds()).thenReturn(List.of(1L, 2L));
+    void duplicateIgnoresWidthWhitespaceCaseAndPunctuationAndDoesNotArchive() {
         when(history.recentQuestionIds("alice")).thenReturn(Set.of(1L));
-        when(history.recentQuestionIds("bob")).thenReturn(Set.of(2L));
-        when(questions.selectById(1L)).thenReturn(question(1L));
-        when(questions.selectById(2L)).thenReturn(question(2L));
-
-        assertEquals(2L, service.selectForUser("alice").orElseThrow().getId());
-        assertEquals(1L, service.selectForUser("bob").orElseThrow().getId());
+        when(questions.selectBatchIds(Set.of(1L))).thenReturn(List.of(archived(1L, "什么是 ｇｃ　ＲＯＯＴＳ ?")));
+        assertTrue(service.generateForUser("alice").isEmpty());
+        verify(questions, never()).insert(any(Question.class));
+        verify(history, never()).recordAccepted(anyString(), anyLong(), any());
     }
 
     @Test
-    void previewDoesNotExposeAnswerOrTouchUserHistory() throws Exception {
-        when(questions.selectAllIds()).thenReturn(List.of(1L));
-        when(questions.selectById(1L)).thenReturn(question(1L));
+    void differentUsersHaveIndependentGenerationExclusionsAndNoBankExhaustion() {
+        when(history.recentQuestionIds("alice")).thenReturn(Set.of(1L));
+        when(questions.selectBatchIds(Set.of(1L))).thenReturn(List.of(archived(1L, generated.content())));
+        assertTrue(service.generateForUser("alice").isEmpty());
+        assertEquals(generated.content(), service.generateForUser("bob").orElseThrow().getContent());
+        verify(llm).generate(List.of(generated.content()));
+        verify(llm).generate(List.of());
+    }
 
-        QuestionPreview preview = service.previewRandom().orElseThrow();
+    @Test
+    void sendsOnlyPastQuestionContentsToModelNotAnswersOrUserId() {
+        when(history.recentQuestionIds("alice-private-openid")).thenReturn(Set.of(1L));
+        when(questions.selectBatchIds(Set.of(1L))).thenReturn(List.of(archived(1L, "什么是内存屏障？")));
+        service.generateForUser("alice-private-openid").orElseThrow();
+        verify(llm).generate(List.of("什么是内存屏障？"));
+    }
+
+    @Test
+    void previewGeneratesWithoutPersistingHistoryOrExposingAnswer() throws Exception {
+        QuestionPreview preview = service.generatePreview();
         String json = new ObjectMapper().writeValueAsString(preview);
-        assertEquals(1L, preview.id());
+        assertNull(preview.id());
+        assertEquals(generated.content(), preview.content());
         assertFalse(json.contains("answer"));
-        assertFalse(json.contains("参考答案"));
-        verifyNoInteractions(history);
+        assertFalse(json.contains(generated.answer()));
+        verifyNoInteractions(questions, history);
     }
 
     @Test
-    void emptyBankReturnsEmptyPreview() {
-        when(questions.selectAllIds()).thenReturn(List.of());
-        assertTrue(service.previewRandom().isEmpty());
-        verifyNoInteractions(history);
+    void unavailableModelNeverFallsBackToLocalQuestions() {
+        when(llm.generate(anyList())).thenThrow(new DependencyUnavailableException("LLM_TIMEOUT", "超时", null));
+        assertEquals("LLM_TIMEOUT", assertThrows(DependencyUnavailableException.class,
+                () -> service.generateForUser("alice")).getCode());
+        verifyNoInteractions(questions);
     }
 
     @Test
-    void databaseFailureIsNotReportedAsExhaustion() {
-        when(questions.selectAllIds())
-                .thenThrow(new DataAccessResourceFailureException("database unavailable"));
-        DependencyUnavailableException error = assertThrows(DependencyUnavailableException.class,
-                service::previewRandom);
-        assertEquals("QUESTION_DEPENDENCY_FAILURE", error.getCode());
+    void redisFailurePreventsModelCallAndArchive() {
+        when(history.recentQuestionIds("alice")).thenThrow(new DependencyUnavailableException("REDIS_DOWN", "故障", null));
+        assertThrows(DependencyUnavailableException.class, () -> service.generateForUser("alice"));
+        verifyNoInteractions(llm, questions);
     }
 
     @Test
-    void disappearingQuestionIsReportedAsDependencyFailure() {
-        when(questions.selectAllIds()).thenReturn(List.of(1L));
-        when(questions.selectById(1L)).thenReturn(null);
-        assertThrows(DependencyUnavailableException.class, service::previewRandom);
+    void missingHistoricalArchiveFailsClosedRatherThanSkippingDedup() {
+        when(history.recentQuestionIds("alice")).thenReturn(Set.of(1L));
+        when(questions.selectBatchIds(Set.of(1L))).thenReturn(List.of());
+        assertEquals("QUESTION_HISTORY_READ_FAILED", assertThrows(DependencyUnavailableException.class,
+                () -> service.generateForUser("alice")).getCode());
+        verifyNoInteractions(llm);
     }
 
-    private Question question(long id) {
+    @Test
+    void failedArchiveIsNotReturnedAsUsableQuestion() {
+        when(questions.insert(any(Question.class))).thenThrow(new DataAccessResourceFailureException("redis down"));
+        assertEquals("QUESTION_ARCHIVE_FAILED", assertThrows(DependencyUnavailableException.class,
+                () -> service.generateForUser("alice")).getCode());
+    }
+
+    @Test
+    void unsuccessfulInsertCannotProduceUsableQuestion() {
+        when(questions.insert(any(Question.class))).thenReturn(0);
+        assertThrows(DependencyUnavailableException.class, () -> service.generateForUser("alice"));
+    }
+
+    private Question archived(long id, String text) {
         Question question = new Question();
         question.setId(id);
-        question.setCategory("JVM");
-        question.setDifficulty(2);
-        question.setContent("什么是 GC Roots？");
-        question.setAnswer("参考答案：可达性分析的起点。");
+        question.setContent(text);
+        question.setAnswer("private-answer");
         return question;
     }
 }

@@ -1,65 +1,105 @@
 package com.example.agent.service;
 
 import com.example.agent.common.DependencyUnavailableException;
+import com.example.agent.config.PushProperties;
+import com.example.agent.dto.GeneratedQuestion;
 import com.example.agent.dto.QuestionPreview;
 import com.example.agent.entity.Question;
-import com.example.agent.mapper.QuestionMapper;
+import com.example.agent.repository.QuestionRepository;
+import java.text.Normalizer;
+import java.time.Clock;
+import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ThreadLocalRandom;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+@Slf4j
 @Service
 public class QuestionService {
-    private final QuestionMapper questions;
+    private final QuestionRepository questions;
     private final QuestionHistoryService history;
+    private final LlmService llm;
+    private final Clock clock;
+    private final PushProperties properties;
 
-    public QuestionService(QuestionMapper questions, QuestionHistoryService history) {
+    public QuestionService(QuestionRepository questions, QuestionHistoryService history, LlmService llm,
+                           Clock clock, PushProperties properties) {
         this.questions = questions;
         this.history = history;
+        this.llm = llm;
+        this.clock = clock;
+        this.properties = properties;
     }
 
-    public Optional<Question> selectForUser(String userOpenid) {
-        Set<Long> excluded = history.recentQuestionIds(userOpenid);
-        // 必须过滤完整 ID 集合，不能用少量随机样本判断题库耗尽。
-        List<Long> candidates = allIds().stream().filter(id -> !excluded.contains(id)).toList();
-        return selectDetail(candidates);
-    }
-
-    public Optional<QuestionPreview> previewRandom() {
-        // 预览不读取或修改用户历史，也不访问每日推送状态。
-        return selectDetail(allIds()).map(QuestionPreview::from);
-    }
-
-    private List<Long> allIds() {
-        try {
-            return List.copyOf(Objects.requireNonNull(questions.selectAllIds()));
-        } catch (RuntimeException ex) {
-            throw unavailable(ex);
-        }
-    }
-
-    private Optional<Question> selectDetail(List<Long> candidates) {
-        if (candidates.isEmpty()) {
+    public Optional<Question> generateForUser(String userOpenid) {
+        // 先检查 Redis 历史；依赖故障时不调用模型、不发送。
+        Set<Long> recentIds = history.recentQuestionIds(userOpenid);
+        List<String> recent = recentContents(recentIds);
+        GeneratedQuestion generated = llm.generate(recent);
+        String normalized = normalize(generated.content());
+        if (recent.stream().map(QuestionService::normalize).anyMatch(normalized::equals)) {
+            log.warn("模型出题失败 reason=LLM_DUPLICATE_QUESTION");
             return Optional.empty();
         }
-        Long id = candidates.get(ThreadLocalRandom.current().nextInt(candidates.size()));
+        Question question = entity(generated);
+        // 生成后留档，发送前写入失败则绝不调用 QQ。不跨 HTTP 持有存储事务。
         try {
-            Question question = questions.selectById(id);
-            if (question == null || !id.equals(question.getId()) || question.getContent() == null
-                    || question.getContent().isBlank()) {
-                throw new IllegalStateException("题目在选择期间被删除或题干无效");
+            if (questions.insert(question) != 1 || question.getId() == null) {
+                throw new IllegalStateException("生成题目未成功留档");
             }
-            return Optional.of(question);
         } catch (RuntimeException ex) {
-            throw unavailable(ex);
+            throw unavailable("QUESTION_ARCHIVE_FAILED", ex);
+        }
+        return Optional.of(question);
+    }
+
+    public QuestionPreview generatePreview() {
+        // 预览也实时出题，但不写归档、不修改成功历史或每日状态。
+        return QuestionPreview.from(entity(llm.generate(List.of())));
+    }
+
+    private List<String> recentContents(Set<Long> ids) {
+        if (ids.isEmpty()) {
+            return List.of();
+        }
+        try {
+            List<Question> archived = Objects.requireNonNull(questions.selectBatchIds(ids));
+            Set<Long> found = archived.stream().map(Question::getId).collect(java.util.stream.Collectors.toSet());
+            if (!found.equals(ids)) {
+                throw new IllegalStateException("成功历史的题目留档缺失");
+            }
+            return archived.stream().map(Question::getContent).map(content -> {
+                if (content == null || content.isBlank()) {
+                    throw new IllegalStateException("成功历史的题干无效");
+                }
+                return content;
+            }).sorted().toList();
+        } catch (RuntimeException ex) {
+            throw unavailable("QUESTION_HISTORY_READ_FAILED", ex);
         }
     }
 
-    private DependencyUnavailableException unavailable(RuntimeException cause) {
-        return new DependencyUnavailableException("QUESTION_DEPENDENCY_FAILURE",
-                "题库读取失败，必须停止本轮发送", cause);
+    private Question entity(GeneratedQuestion generated) {
+        Question question = new Question();
+        question.setCategory(generated.category());
+        question.setDifficulty(generated.difficulty());
+        question.setContent(generated.content());
+        question.setAnswer(generated.answer());
+        question.setCreatedAt(LocalDateTime.ofInstant(clock.instant(), properties.zoneId()));
+        return question;
+    }
+
+    private static String normalize(String text) {
+        // 去除空白与标点、统一全半角和英文大小写。语义近似仍依赖模型，不能承诺绝不重题。
+        return Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT)
+                .replaceAll("[\\p{Z}\\s\\p{P}]+", "");
+    }
+
+    private DependencyUnavailableException unavailable(String code, RuntimeException cause) {
+        return new DependencyUnavailableException(code, "生成题目留档或历史读取失败，停止本轮发送", cause);
     }
 }

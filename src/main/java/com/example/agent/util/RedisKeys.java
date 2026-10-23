@@ -19,4 +19,24 @@ public final class RedisKeys {
     public static String processedEvent(String appId, String eventIdentity) {
         return "qq:processed_event:" + appId + ":" + eventIdentity;
     }
+
+    public static String archiveSequence(String appId, String kind) {
+        return "agent:sequence:" + appId + ":" + kind;
+    }
+
+    public static String questionArchive(String appId, long id) {
+        return "agent:question:" + appId + ":" + id;
+    }
+
+    public static String pushRecord(String appId, long id) {
+        return "agent:push_record:" + appId + ":" + id;
+    }
+
+    public static String dailyRecord(String appId, String user, java.time.LocalDate date) {
+        return "agent:push_daily:" + appId + ":" + user + ":" + date;
+    }
+
+    public static String acceptedRecords(String appId, String user) {
+        return "agent:accepted_records:" + appId + ":" + user;
+    }
 }

@@ -5,25 +5,12 @@ server:
 spring:
   application:
     name: java-interview-agent
-  datasource:
-    url: ${DB_URL:jdbc:mysql://localhost:3306/interview_agent?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=UTF-8}
-    username: ${DB_USER:root}
-    password: ${DB_PWD:}
   data:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
       timeout: 3s
-  sql:
-    init:
-      mode: always
-      encoding: UTF-8
-      continue-on-error: false
-
-mybatis-plus:
-  configuration:
-    map-underscore-to-camel-case: true
 
 push:
   # 只控制定时任务；手动入口单独由 debug.api-enabled 控制。
@@ -47,6 +34,7 @@ push:
     event-dedup-ttl: 24h
 
 llm:
+  # 生成题目必须启用并配置 Key；关闭时不会回退本地题库。
   enabled: ${LLM_ENABLED:false}
   # 包含版本前缀；代码只去掉尾部斜杠，再追加 /chat/completions。
   base-url: ${LLM_BASE_URL:https://api.deepseek.com/v1}
@@ -54,7 +42,7 @@ llm:
   model: ${LLM_MODEL:deepseek-chat}
   connect-timeout: 3s
   read-timeout: 10s
-  prompt-location: classpath:prompts/question_polish.txt
+  prompt-location: ${LLM_PROMPT_LOCATION:classpath:prompts/question_generate.txt}
 
 debug:
   api-enabled: ${DEBUG_API_ENABLED:false}

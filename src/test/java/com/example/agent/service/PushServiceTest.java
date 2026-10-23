@@ -4,14 +4,15 @@ import com.example.agent.common.DependencyUnavailableException;
 import com.example.agent.config.PushProperties;
 import com.example.agent.dto.BatchStatus;
 import com.example.agent.dto.DeliveryStatus;
+import com.example.agent.dto.GeneratedQuestion;
 import com.example.agent.dto.PushBatchResult;
 import com.example.agent.dto.PushOutcome;
 import com.example.agent.dto.SendResult;
 import com.example.agent.dto.SendStatus;
 import com.example.agent.entity.PushRecord;
 import com.example.agent.entity.Question;
-import com.example.agent.mapper.PushRecordMapper;
-import com.example.agent.mapper.QuestionMapper;
+import com.example.agent.repository.PushRecordRepository;
+import com.example.agent.repository.QuestionRepository;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -40,8 +41,8 @@ class PushServiceTest {
     private final PushProperties properties = new PushProperties();
     private final KnownUserService users = mock(KnownUserService.class);
     private final QuestionHistoryService history = mock(QuestionHistoryService.class);
-    private final QuestionMapper questionMapper = mock(QuestionMapper.class);
-    private final PushRecordMapper recordMapper = mock(PushRecordMapper.class);
+    private final QuestionRepository questionRepository = mock(QuestionRepository.class);
+    private final PushRecordRepository recordRepository = mock(PushRecordRepository.class);
     private final LlmService llm = mock(LlmService.class);
     private final QqSender sender = mock(QqSender.class);
     private final List<PushRecord> stored = new ArrayList<>();
@@ -54,19 +55,25 @@ class PushServiceTest {
         question.setCategory("JVM");
         question.setContent("什么是 GC Roots？");
         question.setAnswer("不应出现在推送中的答案");
+        question.setDifficulty(2);
         when(users.listUsers()).thenReturn(List.of("alice"));
         when(history.recentQuestionIds(anyString())).thenReturn(Set.of());
-        when(questionMapper.selectAllIds()).thenReturn(List.of(1L));
-        when(questionMapper.selectById(1L)).thenReturn(question);
-        when(llm.polish(anyString(), anyString())).thenAnswer(invocation -> invocation.getArgument(1));
+        when(llm.generate(anyList())).thenReturn(new GeneratedQuestion("JVM", 2,
+                "什么是 GC Roots？", "不应出现在推送中的答案"));
+        when(questionRepository.insert(any(Question.class))).thenAnswer(call -> {
+            Question generated = call.getArgument(0);
+            generated.setId(1L);
+            return 1;
+        });
+        when(questionRepository.selectBatchIds(anyCollection())).thenReturn(List.of(question));
         when(sender.sendText(anyString(), anyString())).thenReturn(accepted());
-        when(recordMapper.selectDailyBlocker(anyString(), anyString(), any())).thenAnswer(invocation ->
+        when(recordRepository.selectDailyBlocker(anyString(), anyString(), any())).thenAnswer(invocation ->
                 stored.stream().filter(record -> record.getAppId().equals(invocation.getArgument(0))
                         && record.getUserOpenid().equals(invocation.getArgument(1))
                         && record.getBizDate().equals(invocation.getArgument(2))
                         && Set.of(DeliveryStatus.ACCEPTED, DeliveryStatus.SENDING, DeliveryStatus.UNKNOWN)
                         .contains(record.getDeliveryStatus())).findFirst().orElse(null));
-        when(recordMapper.insert(any(PushRecord.class))).thenAnswer(invocation -> {
+        when(recordRepository.insert(any(PushRecord.class))).thenAnswer(invocation -> {
             PushRecord record = invocation.getArgument(0);
             record.setId((long) stored.size() + 1);
             PushRecord snapshot = new PushRecord();
@@ -74,7 +81,7 @@ class PushServiceTest {
             stored.add(snapshot);
             return 1;
         });
-        when(recordMapper.updateById(any(PushRecord.class))).thenAnswer(invocation -> {
+        when(recordRepository.updateById(any(PushRecord.class))).thenAnswer(invocation -> {
             PushRecord update = invocation.getArgument(0);
             PushRecord record = stored.stream().filter(row -> row.getId().equals(update.getId()))
                     .findFirst().orElseThrow();
@@ -86,8 +93,8 @@ class PushServiceTest {
             record.setUpdatedAt(update.getUpdatedAt());
             return 1;
         });
-        pushes = new PushService(users, new QuestionService(questionMapper, history), llm, sender,
-                new PushRecordService(recordMapper, properties), history, properties,
+        pushes = new PushService(users, new QuestionService(questionRepository, history, llm, Clock.fixed(NOW, ZoneOffset.UTC), properties), sender,
+                new PushRecordService(recordRepository, properties), history, properties,
                 Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
@@ -121,7 +128,7 @@ class PushServiceTest {
     void existingDailyBlockerPreventsQuestionSelectionAndSend(DeliveryStatus status) {
         pushes.pushOnce();
         stored.get(0).setDeliveryStatus(status);
-        clearInvocations(sender, questionMapper, history);
+        clearInvocations(sender, questionRepository, history);
 
         PushBatchResult result = pushes.pushOnce();
         assertEquals(1, result.skippedCount());
@@ -131,7 +138,7 @@ class PushServiceTest {
             case UNKNOWN -> PushOutcome.SKIPPED_UNKNOWN;
             default -> throw new IllegalStateException();
         }, result.users().get(0).status());
-        verifyNoInteractions(sender, questionMapper, history);
+        verifyNoInteractions(sender, questionRepository, history);
     }
 
     @Test
@@ -162,8 +169,8 @@ class PushServiceTest {
 
     @Test
     void realMockImplementationDoesNotConsumeHistoryOrDailySuccess() {
-        pushes = new PushService(users, new QuestionService(questionMapper, history), llm, new MockQqSender(),
-                new PushRecordService(recordMapper, properties), history, properties, Clock.fixed(NOW, ZoneOffset.UTC));
+        pushes = new PushService(users, new QuestionService(questionRepository, history, llm, Clock.fixed(NOW, ZoneOffset.UTC), properties), new MockQqSender(),
+                new PushRecordService(recordRepository, properties), history, properties, Clock.fixed(NOW, ZoneOffset.UTC));
         assertEquals(1, pushes.pushOnce().simulatedCount());
         assertEquals(1, pushes.pushOnce().simulatedCount());
         assertEquals(2, stored.size());
@@ -180,25 +187,64 @@ class PushServiceTest {
         assertEquals(BatchStatus.COMPLETED, result.status());
         assertEquals("NO_USERS", result.reasonCode());
         assertTrue(result.users().isEmpty());
-        verifyNoInteractions(sender, history, questionMapper, recordMapper);
+        verifyNoInteractions(sender, history, questionRepository, recordRepository);
     }
 
     @Test
-    void exhaustionDoesNotSendOrInsertRecordOrClearHistory() {
+    void duplicateGeneratedQuestionDoesNotSendOrInsertRecordOrClearHistory() {
         when(history.recentQuestionIds("alice")).thenReturn(Set.of(1L));
         PushBatchResult result = pushes.pushOnce();
         assertEquals(PushOutcome.SKIPPED_NO_QUESTION, result.users().get(0).status());
         assertEquals(1, result.skippedCount());
         assertTrue(stored.isEmpty());
-        verifyNoInteractions(sender, llm);
+        verifyNoInteractions(sender);
+        verify(llm).generate(List.of("什么是 GC Roots？"));
+        verify(questionRepository, never()).insert(any(Question.class));
         verify(history, never()).recordAccepted(anyString(), anyLong(), any());
+    }
+
+    @Test
+    void questionArchiveFailurePreventsSendingAndStopsBatch() {
+        when(users.listUsers()).thenReturn(List.of("alice", "bob"));
+        when(questionRepository.insert(any(Question.class))).thenThrow(new DataAccessResourceFailureException("down"));
+        PushBatchResult result = pushes.pushOnce();
+        assertEquals(BatchStatus.DEPENDENCY_FAILURE, result.status());
+        assertEquals("QUESTION_ARCHIVE_FAILED", result.users().get(0).reasonCode());
+        assertEquals("BATCH_STOPPED", result.users().get(1).reasonCode());
+        assertTrue(stored.isEmpty());
+        verifyNoInteractions(sender);
+    }
+
+    @Test
+    void modelUnavailableDoesNotFallbackToLocalArchiveAndStopsBatch() {
+        when(users.listUsers()).thenReturn(List.of("alice", "bob"));
+        when(llm.generate(anyList())).thenThrow(dependency("LLM_KEY_MISSING"));
+        PushBatchResult result = pushes.pushOnce();
+        assertEquals(BatchStatus.DEPENDENCY_FAILURE, result.status());
+        assertEquals("LLM_KEY_MISSING", result.users().get(0).reasonCode());
+        assertTrue(stored.isEmpty());
+        verifyNoInteractions(sender, questionRepository);
+    }
+
+    @Test
+    void invalidGeneratedQuestionIsVisibleAndDoesNotHideNextUsersResult() {
+        when(users.listUsers()).thenReturn(List.of("alice", "bob"));
+        when(llm.generate(anyList())).thenThrow(new com.example.agent.common.AppException(
+                org.springframework.http.HttpStatus.BAD_GATEWAY, "LLM_QUESTION_INVALID", "题目无效"))
+                .thenReturn(new GeneratedQuestion("JVM", 2, "什么是 GC Roots？", "答案"));
+        PushBatchResult result = pushes.pushOnce();
+        assertEquals(1, result.failedCount());
+        assertEquals(1, result.acceptedCount());
+        assertEquals("LLM_QUESTION_INVALID", result.users().get(0).reasonCode());
+        assertEquals(1, stored.size());
+        verify(sender, never()).sendText(eq("alice"), anyString());
     }
 
     @Test
     void sendingInsertFailurePreventsAnyQqRequestAndStopsRemainingUsers() {
         when(users.listUsers()).thenReturn(List.of("alice", "bob"));
-        when(recordMapper.insert(any(PushRecord.class)))
-                .thenThrow(new DataAccessResourceFailureException("database down"));
+        when(recordRepository.insert(any(PushRecord.class)))
+                .thenThrow(new DataAccessResourceFailureException("redis down"));
         PushBatchResult result = pushes.pushOnce();
         assertEquals(BatchStatus.DEPENDENCY_FAILURE, result.status());
         assertEquals(2, result.skippedCount());
@@ -233,10 +279,10 @@ class PushServiceTest {
     }
 
     @Test
-    void acceptedButDatabaseUpdateFailureKeepsSendingAndNeverCompensatesByResending() {
+    void acceptedButRecordUpdateFailureKeepsSendingAndNeverCompensatesByResending() {
         when(users.listUsers()).thenReturn(List.of("alice", "bob"));
-        when(recordMapper.updateById(any(PushRecord.class)))
-                .thenThrow(new DataAccessResourceFailureException("database down"));
+        when(recordRepository.updateById(any(PushRecord.class)))
+                .thenThrow(new DataAccessResourceFailureException("redis down"));
         PushBatchResult result = pushes.pushOnce();
         assertEquals(BatchStatus.PARTIAL_FAILURE, result.status());
         assertEquals(1, result.acceptedCount());
@@ -251,7 +297,7 @@ class PushServiceTest {
     }
 
     @Test
-    void acceptedButRedisWriteFailureKeepsDatabaseSuccessAndStopsBatch() {
+    void acceptedButRedisWriteFailureKeepsRecordedSuccessAndStopsBatch() {
         when(users.listUsers()).thenReturn(List.of("alice", "bob"));
         doThrow(dependency("HISTORY_WRITE_FAILURE")).when(history).recordAccepted("alice", 1L, NOW);
         PushBatchResult result = pushes.pushOnce();

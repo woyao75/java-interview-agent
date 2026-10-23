@@ -1,5 +1,6 @@
 package com.example.agent.service;
 
+import com.example.agent.common.AppException;
 import com.example.agent.common.DependencyUnavailableException;
 import com.example.agent.common.QqTokenException;
 import com.example.agent.config.PushProperties;
@@ -28,7 +29,6 @@ import org.springframework.stereotype.Service;
 public class PushService {
     private final KnownUserService users;
     private final QuestionService questions;
-    private final LlmService llm;
     private final QqSender sender;
     private final PushRecordService records;
     private final QuestionHistoryService history;
@@ -36,12 +36,11 @@ public class PushService {
     private final Clock clock;
     private final AtomicBoolean running = new AtomicBoolean();
 
-    public PushService(KnownUserService users, QuestionService questions, LlmService llm, QqSender sender,
+    public PushService(KnownUserService users, QuestionService questions, QqSender sender,
                         PushRecordService records, QuestionHistoryService history,
                         PushProperties properties, Clock clock) {
         this.users = users;
         this.questions = questions;
-        this.llm = llm;
         this.sender = sender;
         this.records = records;
         this.history = history;
@@ -77,6 +76,9 @@ public class PushService {
                     log.error("推送依赖故障 code={} user={}", ex.getCode(), QqDiagnostics.maskedUser(user));
                     attempt = new Attempt(userResult(user, null, null, PushOutcome.SKIPPED_DEPENDENCY_FAILURE,
                             ex.getCode(), ex.getMessage(), null, false), true);
+                } catch (AppException ex) {
+                    attempt = new Attempt(userResult(user, null, null, PushOutcome.FAILED,
+                            ex.getCode(), ex.getMessage(), null, false), false);
                 } catch (RuntimeException ex) {
                     log.error("用户推送准备失败 type={} user={}", ex.getClass().getSimpleName(),
                             QqDiagnostics.maskedUser(user));
@@ -108,16 +110,16 @@ public class PushService {
         if (blocker != null) {
             return blocked(user, blocker);
         }
-        Optional<Question> selected = questions.selectForUser(user);
+        Optional<Question> selected = questions.generateForUser(user);
         if (selected.isEmpty()) {
             return new Attempt(userResult(user, null, null, PushOutcome.SKIPPED_NO_QUESTION,
-                    "SKIPPED_NO_QUESTION", "过去 168 小时内没有可选题目", null, false), false);
+                    "LLM_DUPLICATE_QUESTION", "模型生成了近 168 小时已成功发送的题目，本轮跳过", null, false), false);
         }
         Question question = selected.get();
-        String content = llm.polish(question.getCategory(), question.getContent());
+        String content = question.getContent();
         Instant attemptedAt = clock.instant();
         LocalDate attemptDate = businessDate(attemptedAt);
-        // LLM 请求可能跨越北京时间零点，落库前重新检查实际尝试日期。
+        // LLM 请求可能跨越北京时间零点，写入发送记录前重新检查实际尝试日期。
         if (!attemptDate.equals(checkedDate)) {
             blocker = records.dailyBlocker(user, attemptDate);
             if (blocker != null) {
@@ -161,7 +163,7 @@ public class PushService {
         }
         if (sendResult.status() == SendStatus.ACCEPTED) {
             try {
-                // 即使数据库更新失败也尽力保存已确认的成功事实，绝不重新调用 QQ 补偿。
+                // 即使结果记录更新失败也尽力写成功窗口，绝不重新调用 QQ 补偿。
                 history.recordAccepted(user, question.getId(), confirmedAt);
             } catch (DependencyUnavailableException ex) {
                 partial = true;
@@ -183,7 +185,7 @@ public class PushService {
             case ACCEPTED -> PushOutcome.SKIPPED_ALREADY_ACCEPTED;
             case SENDING -> PushOutcome.SKIPPED_SENDING;
             case UNKNOWN -> PushOutcome.SKIPPED_UNKNOWN;
-            default -> throw new IllegalStateException("数据库返回了非阻断状态");
+            default -> throw new IllegalStateException("存储返回了非阻断状态");
         };
         String message = status == DeliveryStatus.ACCEPTED ? "当天已确认成功，跳过"
                 : "当天存在待核对的 " + status + " 记录，禁止自动或手动重发";

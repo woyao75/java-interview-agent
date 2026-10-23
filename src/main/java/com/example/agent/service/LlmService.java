@@ -1,6 +1,9 @@
 package com.example.agent.service;
 
+import com.example.agent.dto.GeneratedQuestion;
+import java.util.List;
+
 public interface LlmService {
-    // 接口仅接收必要分类和题干，不能传入答案、用户标识或聊天记录。
-    String polish(String category, String questionContent);
+    // 仅接收近期成功题干用于避重，不能传入用户标识、历史答案或聊天记录。
+    GeneratedQuestion generate(List<String> recentQuestions);
 }

@@ -94,7 +94,7 @@ class AdversarialProtocolTest {
             "{\"choices\":[{\"message\":{\"content\":\"不能采用\",\"content\":\"问题？加油！\"}}]}",
             "{\"choices\":[{\"message\":{\"content\":\"问题？加油！\"}}]}{}"
     })
-    void ambiguousLlmResponseFallsBackToCompleteOriginal(String body) {
+    void ambiguousLlmResponseFailsWithoutLocalFallback(String body) {
         RestTemplate client = new RestTemplate();
         MockRestServiceServer server = MockRestServiceServer.bindTo(client).build();
         server.expect(requestTo("https://llm.example/v1/chat/completions"))
@@ -105,8 +105,9 @@ class AdversarialProtocolTest {
         properties.setBaseUrl("https://llm.example/v1/");
         LlmService llm = new OpenAiCompatibleLlmService(client, new ObjectMapper(), properties,
                 new DefaultResourceLoader());
-        String original = "Java 17 中 volatile 为什么不能保证复合操作原子性？";
-        assertEquals(original, llm.polish("并发", original));
+        com.example.agent.common.AppException error = assertThrows(com.example.agent.common.AppException.class,
+                () -> llm.generate(java.util.List.of()));
+        assertEquals("LLM_JSON_INVALID", error.getCode());
         server.verify();
     }
 

@@ -76,8 +76,11 @@ class DebugControllerTest {
 
     @Test
     void previewExcludesAnswerAndDoesNotTriggerPush() throws Exception {
-        when(questions.previewRandom()).thenReturn(Optional.of(new QuestionPreview(1L, "JVM", 2, "问题？")));
+        when(questions.generatePreview()).thenReturn(new QuestionPreview(null, "JVM", 2, "问题？"));
         mvc.perform(get("/api/question/random")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.content").value("问题？"))
+                .andExpect(jsonPath("$.data.answer").doesNotExist());
+        mvc.perform(post("/api/question/generate")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.content").value("问题？"))
                 .andExpect(jsonPath("$.data.answer").doesNotExist());
         verifyNoInteractions(pushes);
@@ -85,9 +88,11 @@ class DebugControllerTest {
 
     @Test
     void emptyPreviewAndUnavailableUserStorageAreNotWrappedAsHttp200() throws Exception {
-        when(questions.previewRandom()).thenReturn(Optional.empty());
-        mvc.perform(get("/api/question/random")).andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.code").value("NO_QUESTION"));
+        when(questions.generatePreview()).thenThrow(new DependencyUnavailableException("LLM_DISABLED", "模型未启用", null));
+        mvc.perform(get("/api/question/random")).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("LLM_DISABLED"));
+        mvc.perform(post("/api/question/generate")).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("LLM_DISABLED"));
         when(users.listUsers()).thenThrow(new DependencyUnavailableException("REDIS_DOWN", "不可用", null));
         mvc.perform(get("/api/qq/users")).andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.code").value("REDIS_DOWN"));

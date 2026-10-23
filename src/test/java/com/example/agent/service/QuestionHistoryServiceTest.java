@@ -3,7 +3,7 @@ package com.example.agent.service;
 import com.example.agent.common.DependencyUnavailableException;
 import com.example.agent.config.PushProperties;
 import com.example.agent.entity.PushRecord;
-import com.example.agent.mapper.PushRecordMapper;
+import com.example.agent.repository.PushRecordRepository;
 import com.example.agent.util.RedisKeys;
 import java.time.Clock;
 import java.time.Duration;
@@ -29,7 +29,7 @@ class QuestionHistoryServiceTest {
     private static final Instant NOW = Instant.parse("2026-10-22T01:00:00Z");
     private final PushProperties properties = new PushProperties();
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
-    private final PushRecordMapper records = mock(PushRecordMapper.class);
+    private final PushRecordRepository records = mock(PushRecordRepository.class);
     private final Map<String, Map<String, Double>> data = new HashMap<>();
     private final Map<String, Duration> ttls = new HashMap<>();
     private ZSetOperations<String, String> zsets;
@@ -95,7 +95,7 @@ class QuestionHistoryServiceTest {
     }
 
     @Test
-    void repairsLostRedisHistoryFromDatabaseUsingLatestConfirmation() {
+    void repairsLostRedisHistoryFromAcceptedRecordsUsingLatestConfirmation() {
         Instant older = NOW.minus(Duration.ofDays(2));
         Instant newer = NOW.minus(Duration.ofDays(1));
         when(records.selectRecentAccepted(anyString(), eq("alice"), any()))
@@ -117,7 +117,7 @@ class QuestionHistoryServiceTest {
     }
 
     @Test
-    void databaseConfirmationAtCutoffIsNotRestored() {
+    void recordConfirmationAtCutoffIsNotRestored() {
         when(records.selectRecentAccepted(anyString(), anyString(), any()))
                 .thenReturn(List.of(accepted(1L, NOW.minus(Duration.ofDays(7)))));
 
@@ -136,9 +136,9 @@ class QuestionHistoryServiceTest {
     }
 
     @Test
-    void databaseFailureStopsHistorySelection() {
+    void recordStoreFailureStopsHistorySelection() {
         when(records.selectRecentAccepted(anyString(), anyString(), any()))
-                .thenThrow(new DataAccessResourceFailureException("database unavailable"));
+                .thenThrow(new DataAccessResourceFailureException("record store unavailable"));
         assertThrows(DependencyUnavailableException.class,
                 () -> history(NOW).recentQuestionIds("alice"));
         assertTrue(values(key("alice")).isEmpty());

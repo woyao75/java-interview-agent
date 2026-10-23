@@ -16,7 +16,7 @@ public class LlmProperties implements InitializingBean {
     private String model = "deepseek-chat";
     private Duration connectTimeout = Duration.ofSeconds(3);
     private Duration readTimeout = Duration.ofSeconds(10);
-    private String promptLocation = "classpath:prompts/question_polish.txt";
+    private String promptLocation = "classpath:prompts/question_generate.txt";
 
     @Override
     public void afterPropertiesSet() {
@@ -25,6 +25,6 @@ public class LlmProperties implements InitializingBean {
         PropertyChecks.text(promptLocation, "llm.prompt-location");
         PropertyChecks.timeout(connectTimeout, "llm.connect-timeout");
         PropertyChecks.timeout(readTimeout, "llm.read-timeout");
-        // API Key 缺失允许启动并回退；启用时模板必须由服务在初始化阶段验证。
+        // 允许先启动检查装配；未启用或无 Key 时生成接口明确失败，不使用本地题库。
     }
 }
