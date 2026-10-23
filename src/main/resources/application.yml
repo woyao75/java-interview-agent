@@ -1,0 +1,60 @@
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: java-interview-agent
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3306/interview_agent?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=UTF-8}
+    username: ${DB_USER:root}
+    password: ${DB_PWD:}
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 3s
+  sql:
+    init:
+      mode: always
+      encoding: UTF-8
+      continue-on-error: false
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+
+push:
+  # 只控制定时任务；手动入口单独由 debug.api-enabled 控制。
+  enabled: ${PUSH_ENABLED:false}
+  cron: "${PUSH_CRON:0 0 9 * * ?}"
+  zone: Asia/Shanghai
+  dedup-window: 7d
+  history-key-ttl: 8d
+  qq:
+    mode: ${QQ_MODE:mock}
+    app-id: ${QQ_APP_ID:local-mock}
+    client-secret: ${QQ_CLIENT_SECRET:}
+    bot-secret: ${QQ_BOT_SECRET:}
+    token-url: ${QQ_TOKEN_URL:https://api.bot.qq.com/app/getAppAccessToken}
+    api-base-url: ${QQ_API_BASE_URL:https://api.bot.qq.com}
+    connect-timeout: 5s
+    read-timeout: 5s
+    token-safety-margin: 60s
+    min-message-interval: 2100ms
+    webhook-max-clock-skew: 300s
+    event-dedup-ttl: 24h
+
+llm:
+  enabled: ${LLM_ENABLED:false}
+  # 包含版本前缀；代码只去掉尾部斜杠，再追加 /chat/completions。
+  base-url: ${LLM_BASE_URL:https://api.deepseek.com/v1}
+  api-key: ${LLM_API_KEY:}
+  model: ${LLM_MODEL:deepseek-chat}
+  connect-timeout: 3s
+  read-timeout: 10s
+  prompt-location: classpath:prompts/question_polish.txt
+
+debug:
+  api-enabled: ${DEBUG_API_ENABLED:false}

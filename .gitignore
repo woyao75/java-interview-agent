@@ -1,0 +1,28 @@
+# Maven
+target/
+*.class
+
+# IDE
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.vscode/
+
+# 本地凭证与配置覆盖；示例文件可以提交。
+.env
+.env.*
+!.env.example
+application-local.yml
+application-local.yaml
+
+# 日志与运行文件
+logs/
+*.log
+*.pid
+*.hprof
+
+# 操作系统
+.DS_Store
+Thumbs.db
